@@ -1,6 +1,6 @@
 # Headless Cloudflare WARP on Linux using Hiddify Core
 
-Run Cloudflare WARP from the Linux terminal without keeping the Hiddify GUI open. This guide reuses Hiddify's working WARP configuration and networking engine, runs it as a systemd service, and provides a simple `warp-cli` command to control it.
+Run Cloudflare WARP from the Linux terminal using the standalone Hiddify Core, without installing the Hiddify desktop application or importing configuration files, private keys or registration data from another device.
 
 ```bash
 warp-cli connect
@@ -8,28 +8,429 @@ warp-cli status
 warp-cli disconnect
 ```
 
+Tested on **Ubuntu 26.04 LTS (x86-64)**, using **Hiddify Core v5.9.15** (hiddify-sing-box 1.15.0-alpha.13).
+
 > [!NOTE]
-> This is an unofficial, Hiddify-powered WARP setup, not the official Cloudflare WARP client. Hiddify must remain installed because the CLI binary depends on its shared library. No paid WARP subscription or VPS is required for the setup described here. Only use VPNs on networks where you are permitted to do so.
+> This is an independent setup using the official Hiddify Core binary, not the official Cloudflare WARP client. The `warp-cli` command in this guide is a custom systemd wrapper. No paid subscription, VPS or Hiddify GUI is required. Use VPNs only where permitted by your network's acceptable-use policy.
 
-## Features
+## Contents
 
-- No Hiddify GUI required after the initial setup.
-- System-wide VPN through Hiddify's TUN mode.
-- Automatic endpoint and noise scanning, if enabled in the original Hiddify profile.
-- Persistent WARP registration and cached connection state.
-- Connect, disconnect, restart and check status from the terminal.
-- Optional automatic startup using systemd.
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Usage](#usage)
+- [How it works](#how-it-works)
+- [Troubleshooting](#troubleshooting)
+- [Updating and backups](#updating-and-backups)
+- [Uninstalling](#uninstalling)
+
+## Requirements
+
+- Linux with systemd, TUN support and sudo access.
+- Ubuntu/Debian on x86-64 (AMD64) with glibc for the exact download below.
+- A mobile hotspot or other unrestricted internet connection for initial Cloudflare device registration, if required.
+- `curl`, `jq`, `tar` and standard Linux utilities.
+
+```bash
+sudo apt update
+sudo apt install curl jq ca-certificates tar psmisc
+```
+
+This guide is for a **new installation**. If you already have Hiddify Core installed, back up its configuration and working directory before proceeding. Do not overwrite an existing working installation or run multiple VPN clients at the same time.
+
+## Installation
+
+### 1. Install the standalone core
+
+Use your mobile hotspot for the initial installation if campus Wi-Fi prevents the download or registration.
+
+The upstream universal installer normally selects the latest version. To reproduce the tested setup, this guide downloads the official **v5.9.15** archive directly and installs it into the same standard location, rather than running a latest-version installer as root.
+
+Check your architecture:
+
+```bash
+uname -m
+```
+
+For `x86_64`:
+
+```bash
+mkdir -p ~/hiddify-core-download
+cd ~/hiddify-core-download
+
+curl -fL --retry 2 \
+    https://github.com/hiddify/hiddify-core/releases/download/v5.9.15/hiddify-core-linux-amd64-glibc.tar.gz \
+    -o hiddify-core-linux-amd64-glibc.tar.gz
+```
+
+Verify the archive against the SHA-256 published on the [upstream release assets page](https://github.com/hiddify/hiddify-core/releases/expanded_assets/v5.9.15):
+
+```bash
+printf '%s\n' '0d598dcc10b5baff1bbb4ad114933383424a930cd0c2d04c77a356710997cce8  hiddify-core-linux-amd64-glibc.tar.gz' | sha256sum -c -
+```
+
+Continue only if the result is `OK`.
+
+```bash
+tar -xzf hiddify-core-linux-amd64-glibc.tar.gz
+
+sudo install -m 755 \
+    hiddify-core-linux-amd64-glibc/hiddify-core \
+    /usr/bin/hiddify-core
+
+/usr/bin/hiddify-core version
+```
+
+Expected version (additional build information will also be printed):
+
+```text
+hiddify-core version v5.9.15 hiddify-sing-box version 1.15.0-alpha.13
+```
+
+For ARM64 or other supported architectures, select the appropriate asset from the [v5.9.15 release](https://github.com/hiddify/hiddify-core/releases/tag/v5.9.15) and use its corresponding checksum and extracted directory. Those architectures were not tested for this guide.
+
+### 2. Create the configuration and data directories
+
+```bash
+sudo install -d -m 700 /etc/hiddify-core
+sudo install -d -m 700 /var/lib/hiddify-core
+sudo install -d -m 700 /var/lib/hiddify-core/data
+```
+
+Create the following WARP-only configuration. It contains no personal credentials. The core will generate its own registration during the next step.
+
+```bash
+sudo tee /etc/hiddify-core/config.json >/dev/null <<'JSON'
+{
+  "log": {
+    "level": "info",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "type": "udp",
+        "tag": "dns-direct",
+        "server": "1.1.1.1"
+      },
+      {
+        "type": "https",
+        "tag": "dns-warp",
+        "server": "1.1.1.1",
+        "detour": "warp"
+      }
+    ],
+    "final": "dns-warp"
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "interface_name": "warp0",
+      "address": [
+        "172.19.0.1/30"
+      ],
+      "mtu": 1500,
+      "auto_route": true,
+      "strict_route": true,
+      "stack": "mixed"
+    }
+  ],
+  "endpoints": [
+    {
+      "type": "warp",
+      "tag": "warp",
+      "mode": "auto",
+      "profile": {
+        "detour": "direct"
+      },
+      "scanner": {
+        "enabled": true,
+        "search_noise": true
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": true,
+    "default_domain_resolver": "dns-direct",
+    "rules": [
+      {
+        "port": 53,
+        "action": "hijack-dns"
+      }
+    ],
+    "final": "warp"
+  },
+  "experimental": {
+    "cache_file": {
+      "enabled": true,
+      "path": "data/clash.db",
+      "store_warp_config": true
+    }
+  }
+}
+JSON
+
+sudo chmod 600 /etc/hiddify-core/config.json
+```
+
+The TUN subnet must not conflict with a local network or Docker subnet. This configuration uses modern DNS syntax and does not require legacy DNS compatibility environment variables.
+
+### 3. Register a fresh WARP device using a mobile hotspot
+
+> [!IMPORTANT]
+> Initial registration repeatedly failed on the tested campus network, even though ordinary internet access worked. Registration succeeded using a mobile hotspot. Do this step on your hotspot before attempting to use the TUN VPN on college Wi-Fi.
+
+Disconnect college Wi-Fi, connect to the hotspot and ensure other VPN clients and Hiddify instances are stopped. If another client is installed, use its own disconnect command first.
+
+Generate a temporary bootstrap configuration from the new configuration. The local proxy allows registration and testing without redirecting the whole system through a tunnel that is not ready yet.
+
+```bash
+sudo jq '
+  .inbounds = [{
+    "type": "mixed",
+    "tag": "proxy-in",
+    "listen": "127.0.0.1",
+    "listen_port": 10808
+  }] |
+  .dns.final = "dns-direct"
+' /etc/hiddify-core/config.json | \
+    sudo tee /etc/hiddify-core/warp-bootstrap.json >/dev/null
+
+sudo chmod 600 /etc/hiddify-core/warp-bootstrap.json
+```
+
+Start a temporary systemd unit:
+
+```bash
+sudo systemd-run --collect \
+    --unit=hiddify-bootstrap \
+    --property=WorkingDirectory=/var/lib/hiddify-core \
+    /usr/bin/hiddify-core \
+    -D /var/lib/hiddify-core \
+    srun -c /etc/hiddify-core/warp-bootstrap.json
+```
+
+Follow the logs:
+
+```bash
+sudo journalctl -u hiddify-bootstrap -f
+```
+
+In the successful hotspot test, Hiddify registered automatically and connected using MASQUE over HTTP/3. The particular protocol may vary. Registration and endpoint selection are asynchronous, so a running process alone does not imply a connected tunnel.
+
+In another terminal, test through the local SOCKS5 proxy:
+
+```bash
+curl --proxy socks5h://127.0.0.1:10808 --noproxy '' \
+    --max-time 30 https://www.cloudflare.com/cdn-cgi/trace
+```
+
+Expected:
+
+```text
+warp=on
+```
+
+If the proxy is not ready, review the logs and retry after registration and connection complete. If registration fails on the hotspot too, see [Troubleshooting](#troubleshooting) rather than proceeding.
+
+Check that the cache exists:
+
+```bash
+sudo ls -lh /var/lib/hiddify-core/data/clash.db
+```
+
+Stop the bootstrap service before starting the permanent VPN. Pressing Ctrl+C in `journalctl` only exits the log viewer; it does **not** stop the service.
+
+```bash
+sudo systemctl stop hiddify-bootstrap
+sudo fuser -v /var/lib/hiddify-core/data/clash.db
+```
+
+`fuser` should show no process using the database. Keep this newly generated database: it contains persistent WARP state and registration information. Do not copy someone else's database.
+
+### 4. Create the permanent systemd service
+
+Create the service using the standard Hiddify Core paths. This is a small local service definition equivalent in purpose to the upstream service with the WARP-specific startup override.
+
+```bash
+sudo tee /etc/systemd/system/hiddify-core.service >/dev/null <<'INI'
+[Unit]
+Description=Hiddify Core (Cloudflare WARP)
+Wants=network-online.target
+After=network-online.target nss-lookup.target
+
+[Service]
+Type=simple
+WorkingDirectory=/var/lib/hiddify-core
+ExecStart=/usr/bin/hiddify-core -D /var/lib/hiddify-core srun -c /etc/hiddify-core/config.json
+Restart=on-failure
+RestartSec=10s
+LimitNOFILE=infinity
+
+[Install]
+WantedBy=multi-user.target
+INI
+
+sudo systemctl daemon-reload
+```
+
+The service runs as root by default to configure the TUN interface and routes. Both `WorkingDirectory` and `-D` point at the same directory so relative cache paths resolve consistently. `srun -c` loads the full JSON configuration.
+
+Switch back to college Wi-Fi. Start the permanent service:
+
+```bash
+sudo systemctl start hiddify-core
+```
+
+Follow its logs:
+
+```bash
+sudo journalctl -u hiddify-core -f
+```
+
+The tested campus connection initially failed to establish the tunnel chosen on the hotspot, then recovered automatically after protocol selection and endpoint scanning. Initial failures are not necessarily permanent. If the connection does not recover, stop the service to restore normal network access and troubleshoot.
+
+Verify from another terminal:
+
+```bash
+curl --noproxy '*' --max-time 20 \
+    https://www.cloudflare.com/cdn-cgi/trace
+```
+
+Look for `warp=on` (or `warp=plus` if applicable), and check the service:
+
+```bash
+systemctl show hiddify-core \
+    -p ActiveState -p SubState -p MainPID -p NRestarts
+```
+
+A healthy result is `ActiveState=active`, `SubState=running`, a nonzero PID that stays the same and no increasing restart count. A successful trace alone does not establish which VPN process provided the connection, so ensure only this service is running.
+
+After the successful connection, perform one restart and repeat the checks:
+
+```bash
+sudo systemctl restart hiddify-core
+```
+
+Automatic startup at boot is optional and is **not enabled** by these installation steps.
+
+### 5. Create the `warp-cli` command
+
+> [!WARNING]
+> This is a custom command, not Cloudflare's official CLI. If `/usr/bin/warp-cli` is installed, this wrapper may take precedence in your `PATH`. To avoid a name conflict, use `/usr/local/bin/hiddify-warp-cli` instead and substitute that name in the usage examples. Do not overwrite the official binary.
+
+```bash
+sudo install -d -m 755 /usr/local/bin
+sudo tee /usr/local/bin/warp-cli >/dev/null <<'SCRIPT'
+#!/bin/bash
+
+SERVICE=hiddify-core.service
+
+case "${1:-}" in
+    connect)
+        sudo systemctl start "$SERVICE"
+        ;;
+    disconnect)
+        sudo systemctl stop "$SERVICE"
+        ;;
+    restart)
+        sudo systemctl restart "$SERVICE"
+        ;;
+    status)
+        state=$(systemctl is-active "$SERVICE")
+        printf 'Service: %s\n' "$state"
+        if [ "$state" != active ]; then
+            exit 1
+        fi
+        if ! trace=$(curl --noproxy '*' -fsS --max-time 20 \
+            https://www.cloudflare.com/cdn-cgi/trace); then
+            echo 'WARP: Unable to verify connection'
+            exit 1
+        fi
+        printf '%s\n' "$trace" | grep -E '^(warp|ip|colo)='
+        printf '%s\n' "$trace" | grep -Eq '^warp=(on|plus)$'
+        ;;
+    enable)
+        sudo systemctl enable "$SERVICE"
+        ;;
+    disable)
+        sudo systemctl disable "$SERVICE"
+        ;;
+    logs)
+        sudo journalctl -u "$SERVICE" -f
+        ;;
+    version|--version)
+        /usr/bin/hiddify-core version
+        ;;
+    help|--help|-h)
+        echo 'Usage: warp-cli {connect|disconnect|restart|status|enable|disable|logs|version}'
+        ;;
+    *)
+        echo 'Usage: warp-cli {connect|disconnect|restart|status|enable|disable|logs|version}' >&2
+        exit 1
+        ;;
+esac
+SCRIPT
+
+sudo chmod 755 /usr/local/bin/warp-cli
+hash -r
+command -v warp-cli
+```
+
+Expected path: `/usr/local/bin/warp-cli`. If using Zsh and the command still points to the old binary, run `rehash` or open a new terminal.
+
+Once the permanent setup works, the bootstrap JSON is no longer required:
+
+```bash
+sudo rm -f /etc/hiddify-core/warp-bootstrap.json
+```
+
+You may keep the downloaded release archive as a backup. No GUI or previously generated data is required.
+
+## Usage
+
+| Command | Description |
+| --- | --- |
+| `warp-cli connect` | Start the VPN service. |
+| `warp-cli disconnect` | Stop the VPN service and restore normal routing. |
+| `warp-cli restart` | Restart the VPN. |
+| `warp-cli status` | Check systemd and verify WARP connectivity. |
+| `warp-cli logs` | Follow the journal; Ctrl+C exits the viewer. |
+| `warp-cli version` | Display the installed core version. |
+| `warp-cli enable` | Enable automatic startup at boot. |
+| `warp-cli disable` | Disable automatic startup at boot without disconnecting. |
+
+Example:
+
+```text
+$ warp-cli connect
+$ warp-cli status
+Service: active
+ip=<Cloudflare-assigned public IP>
+colo=MRS
+warp=on
+```
+
+`connect` returns after systemd starts the process, not after the tunnel becomes ready. Endpoint selection can take tens of seconds or longer on some networks. The public IP and Cloudflare data centre may change between connections.
+
+To disable boot startup and disconnect at the same time, run `warp-cli disable` followed by `warp-cli disconnect`.
 
 ## How it works
 
 ```text
-warp-cli (custom wrapper)
+warp-cli (local wrapper)
         |
         v
-warp-core.service (systemd)
+hiddify-core.service (systemd)
         |
         v
-HiddifyCli (Hiddify Core / modified sing-box)
+Standalone Hiddify Core (TUN / warp0)
         |
         v
 Cloudflare WARP
@@ -38,357 +439,135 @@ Cloudflare WARP
 Internet
 ```
 
-The wrapper starts or stops a systemd service. The service runs Hiddify's existing networking engine using a local copy of its configuration and cache database. The original Hiddify desktop application is not needed while the service is running.
+Hiddify's WARP endpoint handles device registration and automatic tunnel selection. The registration and connection state are stored locally so they can be reused after a restart. The configuration uses one WARP endpoint instead of a collection of GUI-generated profiles.
 
-## Requirements
+The tested configuration worked with MASQUE on the hotspot. On campus Wi-Fi, MASQUE attempts timed out or reset and the core subsequently selected AWG; a later Cloudflare trace confirmed WARP connectivity. The exact successful AWG handshake and the cause of the campus network's interference were not conclusively established.
 
-- Linux with systemd (this guide was tested on Ubuntu, x86-64).
-- [Hiddify](https://github.com/hiddify/hiddify-app/releases) installed as a native Linux package, with its CLI at `/opt/hiddify/HiddifyCli`.
-- A working WARP profile in Hiddify, using TUN/VPN mode.
-- `sudo` access, `curl` and `jq`.
-
-The tested versions were **Hiddify Core v5.9.15** and **hiddify-sing-box 1.15.0-alpha.13**. Paths and configuration formats may differ in other versions or installation methods.
-
-Install the command-line utilities if necessary:
-
-```bash
-sudo apt install curl jq
-```
-
-Check that Hiddify's core is available:
-
-```bash
-/opt/hiddify/HiddifyCli version
-```
-
-## Installation
-
-### 1. Connect to WARP using Hiddify
-
-Open the Hiddify desktop application, select a working WARP profile and enable TUN/VPN mode. Connect and verify that terminal traffic passes through WARP:
-
-```bash
-curl --max-time 20 https://www.cloudflare.com/cdn-cgi/trace
-```
-
-Look for:
+### File locations
 
 ```text
-warp=on
+/usr/bin/hiddify-core                    # Upstream standalone executable
+/etc/hiddify-core/config.json             # New WARP-only configuration
+/var/lib/hiddify-core/data/clash.db       # Locally generated private state
+/etc/systemd/system/hiddify-core.service  # Local systemd service
+/usr/local/bin/warp-cli                   # Custom command wrapper
 ```
 
-If this does not work, resolve the issue in Hiddify before continuing. This guide reuses a known-working configuration; it does not create a working WARP profile from scratch.
-
-### 2. Copy the working configuration
-
-While Hiddify is still connected, create a private directory for the standalone service and copy its generated configuration:
-
-```bash
-sudo install -d -m 700 /etc/warp-core /etc/warp-core/data
-
-sudo install -m 600 \
-    /var/lib/hiddify-admin-bgservice/core/work/data/current-config.json \
-    /etc/warp-core/config.json
-```
-
-Check the cache path used by the configuration:
-
-```bash
-sudo jq '.experimental.cache_file' /etc/warp-core/config.json
-```
-
-Expected output in the tested setup:
-
-```json
-{
-  "enabled": true,
-  "path": "data/clash.db"
-}
-```
-
-If your configuration uses a different path, adjust the cache-copy step and working directory accordingly. Do not assume the paths are identical on every Hiddify installation.
-
-### 3. Copy the WARP cache database
-
-Disconnect Hiddify and exit the GUI (including the system tray). Ensure the original connection and any manually started core are stopped before copying the database. This avoids copying it during a write.
-
-```bash
-sudo install -m 600 \
-    /var/lib/hiddify-admin-bgservice/core/work/data/clash.db \
-    /etc/warp-core/data/clash.db
-```
-
-**Do not skip this step.** In the tested setup, copying only the configuration resulted in repeated `WARP is not connected yet, registering a device` errors. Copying the existing cache database resolved the problem.
-
-The configuration and database may contain private keys, registration credentials and other sensitive data. Keep them local with root-only permissions. Never commit either file to GitHub.
-
-### 4. Test the standalone core
-
-Keep the Hiddify GUI disconnected. If the official Cloudflare WARP client is installed, disconnect it too (use `/usr/bin/warp-cli disconnect` if that is its executable path).
-
-Start Hiddify Core directly:
-
-```bash
-sudo env \
-    ENABLE_DEPRECATED_INDEPENDENT_DNS_CACHE=true \
-    ENABLE_DEPRECATED_LEGACY_DNS_RULE_STRATEGY=true \
-    /opt/hiddify/HiddifyCli \
-    -D /etc/warp-core \
-    srun -c /etc/warp-core/config.json
-```
-
-- `-D` sets the working directory, including the location of the `data` subdirectory.
-- `srun -c` runs the existing full configuration rather than generating a new one.
-- The two environment variables allow legacy DNS settings used by the tested version of Hiddify.
-
-Leave this terminal running. Open another terminal and test:
-
-```bash
-curl --max-time 20 https://www.cloudflare.com/cdn-cgi/trace
-```
-
-If the output contains `warp=on` (or `warp=plus`), the standalone connection works. To watch the connection logs:
-
-```bash
-sudo tail -f /etc/warp-core/data/box.log
-```
-
-Press `Ctrl+C` in the terminal running the core to stop it before proceeding.
-
-### 5. Create the systemd service
-
-Create a service file:
-
-```bash
-sudo nano /etc/systemd/system/warp-core.service
-```
-
-Paste the following configuration:
-
-```ini
-[Unit]
-Description=Standalone Cloudflare WARP
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=/etc/warp-core
-Environment=ENABLE_DEPRECATED_INDEPENDENT_DNS_CACHE=true
-Environment=ENABLE_DEPRECATED_LEGACY_DNS_RULE_STRATEGY=true
-ExecStart=/opt/hiddify/HiddifyCli -D /etc/warp-core srun -c /etc/warp-core/config.json
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Save the file (`Ctrl+O`, Enter, `Ctrl+X` in nano), then reload systemd and start the service:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl start warp-core
-```
-
-Check both the service and the tunnel:
-
-```bash
-systemctl status warp-core --no-pager
-curl --max-time 20 https://www.cloudflare.com/cdn-cgi/trace
-```
-
-A running service does not necessarily mean that WARP has finished connecting. Verify `warp=on` or `warp=plus` before proceeding.
-
-### 6. Create the `warp-cli` wrapper
-
-To control the service with short commands, create a shell script:
-
-```bash
-sudo nano /usr/local/bin/warp-cli
-```
-
-> [!IMPORTANT]
-> This name is also used by Cloudflare's official CLI. On systems where `/usr/local/bin` precedes `/usr/bin` in `PATH`, this wrapper takes priority without replacing the official binary. If you want to avoid the name conflict, save it as `/usr/local/bin/warp-core-cli` instead and use that name in the following commands.
-
-Paste this script:
-
-```bash
-#!/bin/bash
-
-case "${1:-}" in
-    connect)
-        sudo systemctl start warp-core
-        ;;
-    disconnect)
-        sudo systemctl stop warp-core
-        ;;
-    restart)
-        sudo systemctl restart warp-core
-        ;;
-    status)
-        if ! systemctl is-active --quiet warp-core; then
-            echo "Service: Disconnected"
-            exit 0
-        fi
-
-        echo "Service: Running"
-        if ! trace=$(curl -fsS --max-time 20 \
-            https://www.cloudflare.com/cdn-cgi/trace); then
-            echo "WARP: Unable to verify connection"
-            exit 1
-        fi
-
-        printf '%s\n' "$trace" | grep -E '^(warp|ip|colo)='
-        if ! printf '%s\n' "$trace" | grep -Eq '^warp=(on|plus)$'; then
-            echo "WARP: Not connected"
-            exit 1
-        fi
-        ;;
-    enable)
-        sudo systemctl enable warp-core
-        ;;
-    disable)
-        sudo systemctl disable warp-core
-        ;;
-    logs)
-        sudo tail -f /etc/warp-core/data/box.log
-        ;;
-    *)
-        echo "Usage: warp-cli {connect|disconnect|restart|status|enable|disable|logs}"
-        exit 1
-        ;;
-esac
-```
-
-Make the script executable and refresh the shell command cache:
-
-```bash
-sudo chmod 755 /usr/local/bin/warp-cli
-hash -r
-command -v warp-cli
-```
-
-Expected path: `/usr/local/bin/warp-cli`. Use `rehash` in Zsh if needed, or open a new terminal.
-
-## Usage
-
-| Command | Description |
-| --- | --- |
-| `warp-cli connect` | Start the VPN service. |
-| `warp-cli disconnect` | Stop the VPN service. |
-| `warp-cli status` | Check service state, public IP, Cloudflare data centre and WARP status. |
-| `warp-cli restart` | Restart the VPN service. |
-| `warp-cli logs` | Follow the VPN log file. Press `Ctrl+C` to stop viewing it. |
-| `warp-cli enable` | Enable automatic service startup at boot. |
-| `warp-cli disable` | Disable automatic startup (does not stop a running service). |
-
-Example:
-
-```text
-$ warp-cli connect
-$ warp-cli status
-Service: Running
-ip=<Cloudflare-assigned public IP>
-colo=SIN
-warp=on
-```
-
-The service may take a few seconds to establish its tunnel after `connect`. The public IP and data centre can vary. Connecting and disconnecting may require your sudo password.
-
-Do not run the Hiddify GUI's VPN connection, the official WARP client and the custom service simultaneously, as their routing and TUN interfaces may conflict.
-
-## Configuration and files
-
-```text
-/opt/hiddify/
-    HiddifyCli                  # Original Hiddify CLI (keep installed)
-    ...                         # Hiddify libraries and application files
-/etc/warp-core/
-    config.json                 # Copied working configuration (private)
-    data/
-        clash.db                # Persistent cache and WARP state (private)
-        box.log                 # Connection log (generated at runtime)
-/etc/systemd/system/
-    warp-core.service           # Service definition
-/usr/local/bin/
-    warp-cli                    # Custom command-line wrapper
-```
-
-### Are the WARP IP and port fixed?
-
-Not necessarily. The tested Hiddify configuration used automatic WARP mode, empty `server` fields and endpoint scanning. To inspect your own profiles without displaying private keys:
-
-```bash
-sudo jq '.. | objects | select(.type? == "warp") |
-{tag, mode, server, server_port, scanner, rotate_ports, detour}' \
-/etc/warp-core/config.json
-```
-
-A scanner with `enabled: true` and `search_noise: true` indicates that these features are enabled for that profile. Cached results can be reused across restarts. Profiles with a `detour` may use another WARP profile as an intermediate tunnel. Which profile is actually selected depends on the runtime configuration and state.
-
-The WARP server endpoint and your public exit IP are different addresses. A public IP that stays the same across connections is not a guarantee of a static or dedicated IP.
+Logs are written to the systemd journal. No separate `box.log` or GUI-related directory is required by this configuration.
 
 ## Troubleshooting
 
-| Error / symptom | Solution |
-| --- | --- |
-| `independent_cache` is deprecated | Keep `ENABLE_DEPRECATED_INDEPENDENT_DNS_CACHE=true` in the service environment. |
-| Legacy DNS `strategy` is deprecated | Keep `ENABLE_DEPRECATED_LEGACY_DNS_RULE_STRATEGY=true` in the service environment. |
-| `open data/box.log: no such file or directory` | Create `/etc/warp-core/data` with `sudo install -d -m 700 /etc/warp-core/data`. |
-| `WARP is not connected yet, registering a device` | Verify the cache path and copy the working `clash.db` again with both clients stopped. |
-| `Service: Running` but no `warp=on` | Allow time for initialization, check logs, and run the Cloudflare trace test again. |
-| `hiddify-core.so: cannot open shared object file` | Use the original `/opt/hiddify/HiddifyCli` executable. Do not move only the binary to another directory. |
-| `Unit warp-core.service not loaded` when resetting failed state | Check that the service file exists, reload systemd, and start it. Resetting the failed state is not required for a normally stopped service. |
+### WARP is not connected yet, registering a device
 
-Useful diagnostic commands:
+The device has not completed registration. Stop the TUN service if it is running and use the bootstrap procedure on a mobile hotspot. To diagnose the registration API from a normal connection:
 
 ```bash
-systemctl status warp-core --no-pager
-sudo journalctl -u warp-core -n 50 --no-pager
-sudo tail -n 50 /etc/warp-core/data/box.log
-systemctl show warp-core -p ExecStart
+curl -4 -v --noproxy '*' --max-time 15 https://api.cloudflareclient.com/
+resolvectl query api.cloudflareclient.com
 ```
 
-If the service fails repeatedly, stop it with `warp-cli disconnect` before troubleshooting. Do not run the original Hiddify VPN and the standalone service together.
+DNS resolution alone does not establish HTTPS reachability. An HTTP response, even an error response, establishes that TLS/HTTP worked for this request but does not guarantee registration success. A timeout can indicate a network restriction or another connectivity problem.
 
-### Updating Hiddify
+### Service starts but internet stops working
 
-Keep Hiddify installed. Its package manages the CLI and required shared libraries, including `hiddify-core.so`. Simply copying `HiddifyCli` elsewhere is not sufficient.
-
-After an update, verify that the CLI still supports `srun`, test the service again, and refresh the copied configuration/cache if necessary. The legacy DNS compatibility flags are version-specific and may stop working when the deprecated settings are removed.
-
-## Uninstalling the custom setup
-
-To remove the custom service and wrapper while keeping Hiddify itself:
+Check live logs and the trace. While TUN is active, requests can fail until the tunnel is ready. If it does not recover, disconnect:
 
 ```bash
-sudo systemctl disable --now warp-core
-sudo rm /etc/systemd/system/warp-core.service
-sudo rm /usr/local/bin/warp-cli
+warp-cli disconnect
+```
+
+Verify normal internet access and consult the network administrator if VPN connections are restricted. The fresh registration can be tested using the local proxy configuration without taking over system routing.
+
+### `initialize cache-file: timeout` or repeated auto-restarts
+
+This was caused by a leftover manual Hiddify Core process in the original testing. The cache database must not be opened by two running instances at once.
+
+```bash
+sudo systemctl stop hiddify-core
+sudo systemctl stop hiddify-bootstrap
+sudo pgrep -ax hiddify-core
+sudo fuser -v /var/lib/hiddify-core/data/clash.db
+```
+
+If the bootstrap unit has already disappeared, its stop command can report that it is not loaded; that is harmless. Inspect any remaining process and terminate only the confirmed leftover instance with `sudo kill -TERM PID` (replace `PID` with its actual number). Once no process holds the database:
+
+```bash
+sudo systemctl reset-failed hiddify-core
+sudo systemctl start hiddify-core
+```
+
+Do not delete the database to fix a lock: doing so can discard your registration and cached state.
+
+### `starting TUN interface: set routes: add route 0: file exists`
+
+Check that no other VPN service or manual Hiddify process is running. Check for interface or subnet conflicts:
+
+```bash
+ip -br addr
+ip rule
+ip route show table all
+```
+
+Do not blindly flush routes or remove unknown interfaces. Stop the conflicting service cleanly.
+
+### Other diagnostics
+
+```bash
+systemctl status hiddify-core --no-pager -l
+sudo journalctl -u hiddify-core -n 80 --no-pager
+systemctl show hiddify-core -p ExecStart -p WorkingDirectory -p NRestarts
+sudo journalctl -u hiddify-core --no-pager | \
+    grep -Ei 'auto mode|scanner: using|scanner: noise|handshake|connected to|fatal'
+```
+
+A monitoring API returning HTTP 429 is usually a rate-limit warning and does not by itself mean the VPN has failed. DNS errors can be a consequence of an unready tunnel. Judge connectivity using the trace and service health, not a single warning.
+
+## Updating and backups
+
+The tested baseline is v5.9.15. Initial testing with v6.0.0 did not establish a working tunnel, but a regression in that version was not conclusively isolated. Do not assume every newer release is incompatible; test upgrades separately and keep a rollback copy.
+
+Stop the service before backing up its database:
+
+```bash
+warp-cli disconnect
+sudo tar -czf /root/hiddify-core-backup.tar.gz \
+    -C / etc/hiddify-core var/lib/hiddify-core
+sudo chmod 600 /root/hiddify-core-backup.tar.gz
+```
+
+Restart with `warp-cli connect` when needed. Back up the matching binary and service definition separately if you intend to upgrade.
+
+> [!CAUTION]
+> Never publish `clash.db`, registration credentials, private keys or unredacted diagnostic logs. The example JSON in this guide does not contain device credentials, but runtime files and logs can reveal sensitive information. Each new user should register their own device.
+
+## Uninstalling
+
+Stop and disable the service, then remove the files installed by this guide:
+
+```bash
+sudo systemctl disable --now hiddify-core
+sudo rm -f /etc/systemd/system/hiddify-core.service
+sudo rm -f /usr/local/bin/warp-cli
+sudo rm -f /usr/bin/hiddify-core
 sudo systemctl daemon-reload
 hash -r
 ```
 
-If you no longer need the copied configuration or WARP state, you may also delete `/etc/warp-core`:
+Only if you no longer need the configuration and WARP registration, remove the data directories too:
 
 ```bash
-sudo rm -rf /etc/warp-core
+sudo rm -rf /etc/hiddify-core /var/lib/hiddify-core
 ```
 
-**Warning:** This last command permanently deletes the copied configuration, cache and logs. It does not delete Hiddify's original application data. If you used the alternate wrapper name, remove that file instead.
-
-## Background
-
-This setup was developed after the official WARP client failed to connect on a restricted Wi-Fi network, while Hiddify's WARP profile worked. An alternative client, Warp-Plus, completed WireGuard handshakes but failed its connectivity tests even on a mobile hotspot. Reusing the original Hiddify configuration and its persistent cache proved successful. The exact cause of the original network restriction was not established.
+This permanently removes the local registration and cache. It does not remove any separately installed Cloudflare client. The commands above assume you installed using this guide, not a separate package manager.
 
 ## References
 
-- [Hiddify App](https://github.com/hiddify/hiddify-app)
 - [Hiddify Core](https://github.com/hiddify/hiddify-core)
-- [Hiddify Core CLI documentation](https://hiddify.com/core/cli/)
+- [Hiddify Core v5.9.15](https://github.com/hiddify/hiddify-core/releases/tag/v5.9.15)
+- [Hiddify Core CLI reference](https://hiddify.com/core/cli/)
+- [Hiddify Core guide](https://hiddify.com/core/)
 - [sing-box documentation](https://sing-box.sagernet.org/)
-- [Cloudflare WARP / Cloudflare One client documentation](https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/warp/)
+- [Cloudflare One client documentation](https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/warp/)
 
-This is an independent guide and is not affiliated with Cloudflare or Hiddify.
+This is an independent community guide, not affiliated with Cloudflare or Hiddify. Network conditions and software versions can change; success on every network or Linux distribution is not guaranteed.
